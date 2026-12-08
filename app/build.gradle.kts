@@ -12,8 +12,8 @@ android {
         applicationId = "com.nikonconnect.app"
         minSdk = 36
         targetSdk = 36
-        versionCode = 27
-        versionName = "0.1.26"
+        versionCode = 34
+        versionName = "0.2.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true

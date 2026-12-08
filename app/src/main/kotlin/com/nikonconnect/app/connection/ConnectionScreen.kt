@@ -123,6 +123,7 @@ fun NikonConnectRoot(
     onRequestThumbnail: (UInt) -> Unit,
     onRequestPreview: (UInt) -> Unit,
     onDismissPreview: () -> Unit,
+    onRemoteControl: () -> Unit = {},
 ) {
     val reducedMotion = rememberReducedMotion()
     AnimatedContent(
@@ -155,6 +156,7 @@ fun NikonConnectRoot(
                 onRequestThumbnail = onRequestThumbnail,
                 onRequestPreview = onRequestPreview,
                 onDismissPreview = onDismissPreview,
+                onRemoteControl = onRemoteControl,
             )
         } else {
             ConnectionScreen(connection, onConnect)
@@ -312,6 +314,7 @@ private fun GalleryScreen(
     onRequestThumbnail: (UInt) -> Unit,
     onRequestPreview: (UInt) -> Unit,
     onDismissPreview: () -> Unit,
+    onRemoteControl: () -> Unit,
 ) {
     val filters = GalleryFilter.entries
     val gridStates = listOf(
@@ -412,7 +415,7 @@ private fun GalleryScreen(
     Box(Modifier.fillMaxSize()) {
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
-            topBar = { GalleryHeader(onDisconnect) },
+            topBar = { GalleryHeader(onDisconnect, onRemoteControl, !state.isLoading && !state.isTransferring) },
         ) { padding ->
             Box(Modifier.fillMaxSize().padding(padding)) {
             Column(
@@ -675,7 +678,7 @@ private fun List<GalleryAssetUi>.forFilter(filter: GalleryFilter): List<GalleryA
     }
 
 @Composable
-private fun GalleryHeader(onDisconnect: () -> Unit) {
+private fun GalleryHeader(onDisconnect: () -> Unit, onRemoteControl: () -> Unit, remoteEnabled: Boolean) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -700,6 +703,9 @@ private fun GalleryHeader(onDisconnect: () -> Unit) {
                 fontWeight = FontWeight.Bold,
                 letterSpacing = (-.7).sp,
             )
+        }
+        TextButton(onClick = onRemoteControl, enabled = remoteEnabled, modifier = Modifier.heightIn(min = 48.dp)) {
+            Text("遥控")
         }
         TextButton(
             onClick = onDisconnect,
@@ -873,7 +879,7 @@ private fun CameraHeroCard(
                 contentAlignment = Alignment.Center,
             ) {
                 Image(
-                    painter = painterResource(cameraProductDrawable(connection.title)),
+                    painter = painterResource(R.drawable.camera_placeholder),
                     contentDescription = if (collapse < .8f) {
                         "${connection.title} 相机实物图"
                     } else {
@@ -2162,17 +2168,6 @@ private fun rememberReducedMotion(): Boolean {
                 1f,
             ) <= 0f
         }.getOrDefault(false)
-    }
-}
-
-private fun cameraProductDrawable(model: String): Int {
-    val normalized = model
-        .uppercase(Locale.ROOT)
-        .filter(Char::isLetterOrDigit)
-    return when {
-        "ZFC" in normalized -> R.drawable.camera_nikon_zfc
-        "ZF" in normalized -> R.drawable.camera_nikon_zf
-        else -> R.drawable.camera_product_render
     }
 }
 

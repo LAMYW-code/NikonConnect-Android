@@ -17,14 +17,27 @@ import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.IconCompat
 import com.nikonconnect.app.MainActivity
 import com.nikonconnect.app.R
+import com.nikonconnect.ptp.CameraAssetKind
 
 data class DownloadLiveUpdate(
     val fileName: String,
     val currentItem: Int,
     val totalItems: Int,
+    val completedItems: Int,
+    val assetKind: CameraAssetKind?,
     val transferredBytes: Long,
     val totalBytes: Long,
 ) {
+    // A fully received file is not completed until MediaStore publication succeeds.
+    val completedCount: Int
+        get() = completedItems.coerceIn(0, totalItems.coerceAtLeast(0))
+    val shortCriticalText: String
+        get() = "$completedCount/${totalItems.coerceAtLeast(0)}"
+    val notificationTitle: String
+        get() = "正在导入照片 · $percent%"
+    val notificationSubText: String
+        get() = "第 $currentItem / $totalItems 张 · ${assetKind?.badge ?: "文件"}"
+
     val percent: Int
         get() = if (totalBytes <= 0L) 0 else {
             ((transferredBytes.coerceIn(0L, totalBytes).toDouble() / totalBytes) * 100.0).toInt()
@@ -37,6 +50,7 @@ class DownloadLiveUpdateNotifier(context: Context) {
     private var lastPostedAt = 0L
     private var lastPercent = -1
     private var lastItem = -1
+    private var lastCompletedCount = -1
 
     init {
         val channel = NotificationChannel(
@@ -58,12 +72,19 @@ class DownloadLiveUpdateNotifier(context: Context) {
         val now = SystemClock.elapsedRealtime()
         val itemChanged = state.currentItem != lastItem
         val progressChanged = state.percent != lastPercent
-        if (!force && !itemChanged &&
+        val completedChanged = state.completedCount != lastCompletedCount
+        if (!force && !itemChanged && !completedChanged &&
             (!progressChanged || now - lastPostedAt < MIN_UPDATE_INTERVAL_MILLIS)
         ) return
 
         val style = NotificationCompat.ProgressStyle()
+            .addProgressSegment(
+                NotificationCompat.ProgressStyle.Segment(100).setColor(
+                    ContextCompat.getColor(appContext, R.color.notification_progress_blue),
+                ),
+            )
             .setProgress(state.percent)
+            .setStyledByProgress(true)
             .setProgressTrackerIcon(
                 IconCompat.createWithResource(appContext, R.drawable.ic_notification_transfer),
             )
@@ -75,10 +96,12 @@ class DownloadLiveUpdateNotifier(context: Context) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification_transfer)
-            .setContentTitle("正在传输 ${state.currentItem}/${state.totalItems}")
-            .setContentText("${state.fileName} · ${state.percent}%")
-            .setShortCriticalText("${state.percent}%")
+            .setSmallIcon(R.drawable.ic_notification_photos)
+            .setContentTitle(state.notificationTitle)
+            .setSubText(state.notificationSubText)
+            .setContentText(state.fileName)
+            .setShortCriticalText(state.shortCriticalText)
+            .setShowWhen(false)
             .setCategory(Notification.CATEGORY_PROGRESS)
             .setContentIntent(openApp)
             .setStyle(style)
@@ -95,6 +118,7 @@ class DownloadLiveUpdateNotifier(context: Context) {
         lastPostedAt = now
         lastPercent = state.percent
         lastItem = state.currentItem
+        lastCompletedCount = state.completedCount
     }
 
     fun cancel() {
@@ -102,6 +126,7 @@ class DownloadLiveUpdateNotifier(context: Context) {
         lastPostedAt = 0L
         lastPercent = -1
         lastItem = -1
+        lastCompletedCount = -1
     }
 
     private fun canPostNotifications(): Boolean {

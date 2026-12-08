@@ -1,28 +1,18 @@
-# Gradle
 .gradle/
-build/
 .kotlin/
-local.properties
-captures/
-.cxx/
-
-# IDE
 .idea/
+**/build/
+local.properties
 *.iml
-*.ipr
-*.iws
-
-# Android build artifacts
 *.apk
 *.aab
-*.idsig
-output.json
-*.keystore
 *.jks
-
-# macOS / Windows
-.DS_Store
-Thumbs.db
-
-# Logs
+*.keystore
+*.p12
+*.pem
 *.log
+app/src/main/res/drawable-nodpi/camera_*.webp
+app/src/main/res/drawable-nodpi/ic_launcher_transfer_foreground.png
+.env
+.env.*
+.DS_Store

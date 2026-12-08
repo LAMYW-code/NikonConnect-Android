@@ -15,6 +15,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.nikonconnect.app.connection.NikonConnectRoot
 import com.nikonconnect.app.connection.ConnectionViewModel
 import com.nikonconnect.app.connection.ConnectionViewModelFactory
+import com.nikonconnect.app.connection.RemoteControlScreen
 import com.nikonconnect.app.ui.theme.NikonConnectTheme
 
 class MainActivity : ComponentActivity() {
@@ -52,6 +53,7 @@ class MainActivity : ComponentActivity() {
                 val state by connectionViewModel.uiState.collectAsStateWithLifecycle()
                 val gallery by connectionViewModel.galleryState.collectAsStateWithLifecycle()
                 val preview by connectionViewModel.previewState.collectAsStateWithLifecycle()
+                val remote by connectionViewModel.remoteControl.state.collectAsStateWithLifecycle()
                 NikonConnectRoot(
                     connection = state,
                     gallery = gallery,
@@ -66,9 +68,16 @@ class MainActivity : ComponentActivity() {
                     onRequestThumbnail = connectionViewModel::requestThumbnail,
                     onRequestPreview = connectionViewModel::requestPreview,
                     onDismissPreview = connectionViewModel::dismissPreview,
+                    onRemoteControl = connectionViewModel::openRemoteControl,
                 )
+                RemoteControlScreen(state.connectedModel ?: "Nikon", remote, connectionViewModel.remoteControl)
             }
         }
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations) currentViewModel?.remoteControl?.close()
+        super.onStop()
     }
 
     private fun connectWithPermission(connect: () -> Unit) {

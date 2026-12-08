@@ -206,12 +206,14 @@ object PtpIpCodec {
         reader.readPtpString()
         reader.readUShort()
         val operations = reader.readUShortArray().toSet()
-        repeat(4) { reader.readUShortArray() }
+        val events = reader.readUShortArray().toSet()
+        val properties = reader.readUShortArray().toSet()
+        repeat(2) { reader.readUShortArray() }
         val manufacturer = reader.readPtpString().ifBlank { null }
         val model = reader.readPtpString().ifBlank { null }
         val version = reader.readPtpString().ifBlank { null }
         val serial = reader.readPtpString().ifBlank { null }
-        return PtpDeviceInfo(manufacturer, model, version, serial, operations)
+        return PtpDeviceInfo(manufacturer, model, version, serial, operations, events, properties)
     }
 
     fun randomGuid(): ByteArray {

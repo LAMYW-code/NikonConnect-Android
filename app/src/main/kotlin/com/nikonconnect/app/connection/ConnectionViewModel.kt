@@ -5,6 +5,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.nikonconnect.app.AppContainer
 import com.nikonconnect.app.camera.PtpIpCameraSession
+import com.nikonconnect.app.camera.RemoteControlController
+import com.nikonconnect.ptp.PtpDeviceInfo
 import com.nikonconnect.app.camera.resolvePreviewAsset
 import com.nikonconnect.app.notification.DownloadLiveUpdate
 import com.nikonconnect.ptp.CameraAssetKind
@@ -96,6 +98,14 @@ class ConnectionViewModel(private val container: AppContainer) : ViewModel() {
 
     private var networkLease: SelectedNetworkLease? = null
     private var cameraSession: PtpIpCameraSession? = null
+    private var connectedDeviceInfo: PtpDeviceInfo? = null
+    val remoteControl = RemoteControlController(viewModelScope,
+        onClosed = { loadAssets(reset = true) },
+        onConnectionLost = { message ->
+            disconnectResources()
+            showError("请重新连接相机", message, "REMOTE-001")
+        },
+    )
     private val thumbnailRequests = mutableSetOf<UInt>()
     private val previewJobs = mutableMapOf<UInt, Job>()
 
@@ -123,6 +133,7 @@ class ConnectionViewModel(private val container: AppContainer) : ViewModel() {
             "正在连接相机", "正在建立 PTP/IP 命令与事件通道。")
         runCatching { withContext(Dispatchers.IO) { session.connect() } }
             .onSuccess { camera ->
+                connectedDeviceInfo = camera.deviceInfo
                 _uiState.value = ConnectionUiState(
                     stage = ConnectionStage.CONNECTED,
                     title = camera.deviceInfo.model ?: camera.friendlyName,
@@ -138,6 +149,7 @@ class ConnectionViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun loadAssets(reset: Boolean = false) {
+        if (remoteControl.state.value.visible) return
         val session = cameraSession ?: return
         if (_galleryState.value.isLoading) return
         viewModelScope.launch {
@@ -180,14 +192,15 @@ class ConnectionViewModel(private val container: AppContainer) : ViewModel() {
                         isInitialScan = false,
                         hasMore = page.hasMore,
                     )
-                }.onFailure {
+                }.onFailure { error ->
                     _galleryState.value = _galleryState.value.copy(isLoading = false, isInitialScan = false,
-                        error = it.message ?: "无法读取相机文件。")
+                        error = error.message ?: "无法读取相机文件。")
                 }
         }
     }
 
     fun requestThumbnail(handle: UInt) {
+        if (remoteControl.state.value.visible) return
         val session = cameraSession ?: return
         if (_galleryState.value.items.none { it.info.handle == handle && it.thumbnail == null }) return
         if (!thumbnailRequests.add(handle)) return
@@ -203,6 +216,7 @@ class ConnectionViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun requestPreview(handle: UInt) {
+        if (remoteControl.state.value.visible) return
         val session = cameraSession ?: return
         val items = _galleryState.value.items
         val requested = items.firstOrNull { it.info.handle == handle }?.info ?: return
@@ -304,6 +318,7 @@ class ConnectionViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun downloadSelected() {
+        if (remoteControl.state.value.visible) return
         val session = cameraSession ?: return
         val chosen = _galleryState.value.items.filter { it.info.handle in _galleryState.value.selected }
         if (chosen.isEmpty() || _galleryState.value.isTransferring) return
@@ -318,6 +333,8 @@ class ConnectionViewModel(private val container: AppContainer) : ViewModel() {
                             fileName = item.info.fileName,
                             currentItem = index + 1,
                             totalItems = chosen.size,
+                            completedItems = completed,
+                            assetKind = item.info.assetKind,
                             transferredBytes = completedBytes,
                             totalBytes = totalBytes,
                         ),
@@ -341,6 +358,8 @@ class ConnectionViewModel(private val container: AppContainer) : ViewModel() {
                                     fileName = item.info.fileName,
                                     currentItem = index + 1,
                                     totalItems = chosen.size,
+                                    completedItems = completed,
+                                    assetKind = item.info.assetKind,
                                     transferredBytes = completedBytes + current.coerceAtMost(itemSize),
                                     totalBytes = totalBytes,
                                 ),
@@ -355,6 +374,19 @@ class ConnectionViewModel(private val container: AppContainer) : ViewModel() {
                     }
                     completed++
                     completedBytes += itemSize
+                    // Publish the count after export has finished, including MediaStore publication.
+                    container.downloadLiveUpdateNotifier.update(
+                        DownloadLiveUpdate(
+                            fileName = item.info.fileName,
+                            currentItem = index + 1,
+                            totalItems = chosen.size,
+                            completedItems = completed,
+                            assetKind = item.info.assetKind,
+                            transferredBytes = completedBytes,
+                            totalBytes = totalBytes,
+                        ),
+                        force = true,
+                    )
                 }
                 _galleryState.value = _galleryState.value.copy(selected = emptySet(), transferName = null,
                     transferProgress = 1f, transferIndex = 0, transferTotal = 0,
@@ -363,6 +395,16 @@ class ConnectionViewModel(private val container: AppContainer) : ViewModel() {
                 container.downloadLiveUpdateNotifier.cancel()
             }
         }
+    }
+
+    fun openRemoteControl() {
+        val session = cameraSession ?: return
+        val info = connectedDeviceInfo ?: return
+        if (_galleryState.value.isLoading || _galleryState.value.isTransferring || previewJobs.values.any { it.isActive }) {
+            _galleryState.value = _galleryState.value.copy(error = "请等待当前图库加载或照片传输完成后打开遥控。")
+            return
+        }
+        remoteControl.open(session, info)
     }
 
     fun disconnect() {
@@ -374,6 +416,8 @@ class ConnectionViewModel(private val container: AppContainer) : ViewModel() {
     fun permissionDenied() = showError("需要附近 Wi-Fi 权限", "该权限只用于选择名称以 NIKON 开头的相机网络。", "PERM-001")
     private fun showError(title: String, detail: String, code: String) { _uiState.value = ConnectionUiState(ConnectionStage.ERROR, title, detail, diagnosticCode = code) }
     private fun disconnectResources() {
+        remoteControl.reset()
+        connectedDeviceInfo = null
         previewJobs.values.forEach(Job::cancel)
         previewJobs.clear()
         cameraSession?.close()

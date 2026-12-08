@@ -3,19 +3,33 @@ package com.nikonconnect.app.camera
 import android.net.Network
 import com.nikonconnect.ptp.PtpDeviceInfo
 import com.nikonconnect.ptp.PtpIpCodec
+import com.nikonconnect.ptp.PtpReader
 import com.nikonconnect.ptp.PtpIpPacket
 import com.nikonconnect.ptp.PtpIpPacketType
 import com.nikonconnect.ptp.PtpObjectInfo
 import com.nikonconnect.ptp.PtpOperationCode
 import com.nikonconnect.ptp.PtpProtocolException
-import com.nikonconnect.ptp.PtpReader
+import com.nikonconnect.ptp.PtpWriter
+import com.nikonconnect.ptp.PtpCameraResponseException
+import com.nikonconnect.ptp.ExposureProperty
+import com.nikonconnect.ptp.RemoteProperty
+import com.nikonconnect.ptp.NIKON_AUTO_ISO_PROPERTY_CODES
+import com.nikonconnect.ptp.NikonAutoIsoProperty
+import com.nikonconnect.ptp.parseRemoteProperty
+import com.nikonconnect.ptp.parseNikonAutoIsoProperty
+import com.nikonconnect.ptp.extractLiveViewJpeg
+import com.nikonconnect.ptp.requireSingleCaptureMode
 import com.nikonconnect.ptp.PtpResponseCode
+import com.nikonconnect.ptp.NikonAutofocusResult
+import com.nikonconnect.ptp.autofocusReadyResult
+import com.nikonconnect.ptp.autofocusStartResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -46,6 +60,11 @@ data class InitialAssetScanProgress(
     val totalCandidates: Int,
 )
 
+data class RemotePropertyWriteResult(
+    val autoIsoControlDetected: Boolean = false,
+    val autoIsoWasDisabled: Boolean = false,
+)
+
 class PtpIpCameraSession(
     private val network: Network,
     private val initiatorGuid: ByteArray,
@@ -60,6 +79,217 @@ class PtpIpCameraSession(
     private val commandMutex = Mutex()
     private var assetHandles: List<UInt>? = null
     private var nextAssetIndex = 0
+    private var remoteMode = false
+    private var liveView = false
+    private var deviceInfo: PtpDeviceInfo? = null
+
+    private suspend fun <T> remoteTransaction(block: suspend () -> T): T = withContext(Dispatchers.IO) {
+        commandMutex.withLock {
+            ensureOpen()
+            try { block() }
+            catch (error: PtpCameraResponseException) { throw error }
+            catch (error: CancellationException) { throw error }
+            catch (error: java.io.IOException) { close(); throw error }
+        }
+    }
+
+    suspend fun enterRemoteControl() = remoteTransaction {
+        val info = deviceInfo ?: error("相机尚未连接")
+        if (!remoteMode && info.supports(PtpOperationCode.NIKON_CHANGE_CAMERA_MODE)) {
+            requestResponseUnlocked(PtpOperationCode.NIKON_CHANGE_CAMERA_MODE, listOf(1u))
+            remoteMode = true
+        }
+    }
+
+    suspend fun readRemoteProperties(): List<RemoteProperty> = remoteTransaction {
+        val info = deviceInfo ?: error("相机尚未连接")
+        if (!info.supports(PtpOperationCode.GET_DEVICE_PROP_DESC)) return@remoteTransaction emptyList()
+        ExposureProperty.entries.filter { it.code in info.propertiesSupported }.mapNotNull { property ->
+            try {
+                parseRemoteProperty(property, requestDataUnlocked(PtpOperationCode.GET_DEVICE_PROP_DESC,
+                    listOf(property.code.toUInt()), 65_536))
+            } catch (error: PtpCameraResponseException) {
+                if (error.responseCode.toInt() in setOf(0x2005, 0x200A)) null else throw error
+            }
+        }
+    }
+
+    suspend fun writeRemoteProperty(property: ExposureProperty, value: Long): RemotePropertyWriteResult = remoteTransaction {
+        val info = deviceInfo ?: error("相机尚未连接")
+        check(info.supports(PtpOperationCode.GET_DEVICE_PROP_DESC)) { "当前连接不支持读取参数范围" }
+        check(info.supports(PtpOperationCode.SET_DEVICE_PROP_VALUE)) { "当前连接不支持修改参数" }
+        // Re-read: physical dials / camera mode may have changed since the screen was opened.
+        val descriptor = parseRemoteProperty(property, requestDataUnlocked(PtpOperationCode.GET_DEVICE_PROP_DESC,
+            listOf(property.code.toUInt()), 65_536))
+        val bytes = descriptor.encode(value)
+
+        val autoIsoProperties = if (property == ExposureProperty.ISO && value != 65_535L) {
+            readNikonAutoIsoPropertiesUnlocked(info)
+        } else {
+            emptyList()
+        }
+        val enabledAutoIsoProperties = autoIsoProperties.filter(NikonAutoIsoProperty::enabled)
+        enabledAutoIsoProperties.forEach { autoIso ->
+            writeScalarPropertyUnlocked(autoIso.code, autoIso.encode(enabled = false))
+            awaitAutoIsoDisabledUnlocked(autoIso.code)
+        }
+
+        writeScalarPropertyUnlocked(property.code, bytes)
+        awaitRemotePropertyValueUnlocked(property, value)
+        RemotePropertyWriteResult(
+            autoIsoControlDetected = autoIsoProperties.isNotEmpty(),
+            autoIsoWasDisabled = enabledAutoIsoProperties.isNotEmpty(),
+        )
+    }
+
+    private fun readNikonAutoIsoPropertiesUnlocked(info: PtpDeviceInfo): List<NikonAutoIsoProperty> =
+        NIKON_AUTO_ISO_PROPERTY_CODES.filter { it in info.propertiesSupported }.mapNotNull { code ->
+            try {
+                parseNikonAutoIsoProperty(code, requestDataUnlocked(PtpOperationCode.GET_DEVICE_PROP_DESC,
+                    listOf(code.toUInt()), 65_536))
+            } catch (error: PtpCameraResponseException) {
+                if (error.responseCode.toInt() in setOf(0x2005, 0x200A)) null else throw error
+            }
+        }
+
+    private suspend fun awaitAutoIsoDisabledUnlocked(code: UShort) {
+        repeat(PROPERTY_READBACK_ATTEMPTS) { attempt ->
+            if (attempt > 0) delay(PROPERTY_READBACK_DELAY_MS)
+            try {
+                val descriptor = parseNikonAutoIsoProperty(code,
+                    requestDataUnlocked(PtpOperationCode.GET_DEVICE_PROP_DESC, listOf(code.toUInt()), 65_536))
+                if (!descriptor.enabled) return
+            } catch (error: PtpCameraResponseException) {
+                if (error.responseCode != PtpResponseCode.DEVICE_BUSY || attempt == PROPERTY_READBACK_ATTEMPTS - 1) {
+                    throw error
+                }
+            }
+        }
+        error("自动 ISO 未能关闭；请在相机的 ISO 感光度设置中关闭后重试。")
+    }
+
+    private suspend fun awaitRemotePropertyValueUnlocked(property: ExposureProperty, value: Long) {
+        repeat(PROPERTY_READBACK_ATTEMPTS) { attempt ->
+            if (attempt > 0) delay(PROPERTY_READBACK_DELAY_MS)
+            try {
+                val descriptor = parseRemoteProperty(property,
+                    requestDataUnlocked(PtpOperationCode.GET_DEVICE_PROP_DESC, listOf(property.code.toUInt()), 65_536))
+                if (descriptor.current == value) return
+            } catch (error: PtpCameraResponseException) {
+                if (error.responseCode != PtpResponseCode.DEVICE_BUSY || attempt == PROPERTY_READBACK_ATTEMPTS - 1) {
+                    throw error
+                }
+            }
+        }
+        error("相机未保持${property.label}设置；请检查曝光模式和机身拨盘。")
+    }
+
+    private fun writeScalarPropertyUnlocked(code: UShort, bytes: ByteArray) {
+        val transaction = nextTransaction()
+        val command = commandChannel ?: error("命令通道未连接")
+        command.send(PtpIpCodec.encodeOperationRequest(PtpOperationCode.SET_DEVICE_PROP_VALUE,
+            transaction, listOf(code.toUInt()), dataPhase = 2u))
+        command.send(PtpIpCodec.encodePacket(PtpIpPacketType.START_DATA,
+            PtpWriter().writeUInt(transaction).writeULong(bytes.size.toULong()).toByteArray()))
+        command.send(PtpIpCodec.encodePacket(PtpIpPacketType.END_DATA,
+            PtpWriter().writeUInt(transaction).writeBytes(bytes).toByteArray()))
+        validateResponse(command.receive(), transaction)
+    }
+
+    suspend fun startLiveView() = remoteTransaction {
+        val info = deviceInfo ?: error("相机尚未连接")
+        check(listOf(PtpOperationCode.NIKON_START_LIVE_VIEW, PtpOperationCode.NIKON_END_LIVE_VIEW,
+            PtpOperationCode.NIKON_GET_LIVE_VIEW_IMAGE).all(info::supports)) { "当前连接未报告完整的实时取景能力" }
+        if (!liveView) {
+            requestResponseUnlocked(PtpOperationCode.NIKON_START_LIVE_VIEW)
+            liveView = true
+        }
+    }
+
+    suspend fun readLiveViewFrame(): ByteArray = remoteTransaction {
+        check(liveView) { "取景未开启" }
+        extractLiveViewJpeg(requestDataUnlocked(PtpOperationCode.NIKON_GET_LIVE_VIEW_IMAGE, maxBytes = 8 * 1024 * 1024))
+    }
+
+    suspend fun stopLiveView() = remoteTransaction {
+        if (liveView) {
+            requestResponseUnlocked(PtpOperationCode.NIKON_END_LIVE_VIEW)
+            liveView = false
+        }
+    }
+
+    suspend fun startAutofocus(): NikonAutofocusResult = remoteTransaction {
+        val info = deviceInfo ?: error("相机尚未连接")
+        check(info.supports(PtpOperationCode.NIKON_AF_DRIVE)) { "当前连接未报告自动对焦能力" }
+        autofocusStartResult(
+            requestResponseCodeUnlocked(PtpOperationCode.NIKON_AF_DRIVE),
+            info.supports(PtpOperationCode.NIKON_DEVICE_READY),
+        )
+    }
+
+    suspend fun pollAutofocus(): NikonAutofocusResult = remoteTransaction {
+        check(deviceInfo?.supports(PtpOperationCode.NIKON_DEVICE_READY) == true) {
+            "当前连接未报告对焦结果查询能力"
+        }
+        autofocusReadyResult(requestResponseCodeUnlocked(PtpOperationCode.NIKON_DEVICE_READY))
+    }
+
+    suspend fun cancelAutofocus() = remoteTransaction {
+        check(deviceInfo?.supports(PtpOperationCode.NIKON_AF_DRIVE_CANCEL) == true) {
+            "当前连接未报告自动对焦取消能力"
+        }
+        requestResponseUnlocked(PtpOperationCode.NIKON_AF_DRIVE_CANCEL)
+    }
+
+    /** One command only. Confirmation uses newly created card objects, never a retry of the shutter. */
+    suspend fun captureToCard(): Boolean = remoteTransaction {
+        val info = deviceInfo ?: error("相机尚未连接")
+        if (info.supports(PtpOperationCode.GET_DEVICE_PROP_DESC)) {
+            if (0x5013.toUShort() in info.propertiesSupported) {
+                requireSingleCaptureMode(requestDataUnlocked(PtpOperationCode.GET_DEVICE_PROP_DESC, listOf(0x5013u), 65_536))
+            }
+            if (ExposureProperty.SHUTTER.code in info.propertiesSupported) {
+                val shutter = parseRemoteProperty(ExposureProperty.SHUTTER,
+                    requestDataUnlocked(PtpOperationCode.GET_DEVICE_PROP_DESC, listOf(0x500Du), 65_536))
+                check(shutter.current in 1..300_000L) { "第一版仅支持最长 30 秒的定时曝光，请退出 B/T 门并调整快门。" }
+            }
+        }
+        val before = remoteObjectHandlesUnlocked()
+        if (info.supports(PtpOperationCode.NIKON_CAPTURE_TO_CARD)) {
+            requestResponseUnlocked(PtpOperationCode.NIKON_CAPTURE_TO_CARD,
+                listOf(if (liveView) 0xFFFFFFFFu else 0xFFFFFFFEu, 0u))
+        } else {
+            check(info.supports(PtpOperationCode.INITIATE_CAPTURE)) { "当前连接未报告拍摄能力" }
+            requestResponseUnlocked(PtpOperationCode.INITIATE_CAPTURE, listOf(0u, 0u))
+        }
+        repeat(15) {
+            delay(1000)
+            try {
+                if ((remoteObjectHandlesUnlocked() - before).isNotEmpty()) return@remoteTransaction true
+            } catch (error: PtpCameraResponseException) {
+                if (error.responseCode != PtpResponseCode.DEVICE_BUSY) throw error
+            }
+        }
+        false
+    }
+
+    private fun remoteObjectHandlesUnlocked(): Set<UInt> = PtpIpCodec.parseUIntArray(
+        requestDataUnlocked(PtpOperationCode.GET_OBJECT_HANDLES, listOf(0xFFFFFFFFu, 0u, 0u)),
+    ).toSet()
+
+    suspend fun leaveRemoteControl() = remoteTransaction {
+        try {
+            if (liveView) {
+                requestResponseUnlocked(PtpOperationCode.NIKON_END_LIVE_VIEW)
+                liveView = false
+            }
+        } finally {
+            if (remoteMode) {
+                requestResponseUnlocked(PtpOperationCode.NIKON_CHANGE_CAMERA_MODE, listOf(0u))
+                remoteMode = false
+            }
+        }
+    }
 
     suspend fun connect(): ConnectedCamera = withContext(Dispatchers.IO) {
         try {
@@ -94,6 +324,7 @@ class PtpIpCameraSession(
 
             val deviceInfoPayload = requestDataUnlocked(PtpOperationCode.GET_DEVICE_INFO)
             val deviceInfo = PtpIpCodec.parseDeviceInfo(deviceInfoPayload)
+            this@PtpIpCameraSession.deviceInfo = deviceInfo
             requestResponseUnlocked(PtpOperationCode.OPEN_SESSION, parameters = listOf(1u))
 
             ConnectedCamera(
@@ -272,10 +503,18 @@ class PtpIpCameraSession(
         operation: PtpOperationCode,
         parameters: List<UInt> = emptyList(),
     ) {
+        val responseCode = requestResponseCodeUnlocked(operation, parameters)
+        if (responseCode != PtpResponseCode.OK) throw PtpCameraResponseException(responseCode)
+    }
+
+    private fun requestResponseCodeUnlocked(
+        operation: PtpOperationCode,
+        parameters: List<UInt> = emptyList(),
+    ): UShort {
         val transactionId = nextTransaction()
         val command = commandChannel ?: throw PtpProtocolException("命令通道未连接。")
         command.send(PtpIpCodec.encodeOperationRequest(operation, transactionId, parameters))
-        validateResponse(command.receive(), transactionId)
+        return responseCode(command.receive(), transactionId)
     }
 
     private fun requestDataUnlocked(
@@ -341,6 +580,11 @@ class PtpIpCameraSession(
     }
 
     private fun validateResponse(packet: PtpIpPacket, transactionId: UInt) {
+        val code = responseCode(packet, transactionId)
+        if (code != PtpResponseCode.OK) throw PtpCameraResponseException(code)
+    }
+
+    private fun responseCode(packet: PtpIpPacket, transactionId: UInt): UShort {
         if (packet.type != PtpIpPacketType.OPERATION_RESPONSE) {
             throw PtpProtocolException("未收到 OperationResponse。")
         }
@@ -348,9 +592,7 @@ class PtpIpCameraSession(
         if (response.transactionId != transactionId) {
             throw PtpProtocolException("响应事务号不匹配。")
         }
-        if (response.code != PtpResponseCode.OK) {
-            throw PtpProtocolException("相机返回错误：0x${response.code.toString(16)}")
-        }
+        return response.code
     }
 
     private fun ensureOpen() {
@@ -386,6 +628,8 @@ private fun InitialAssetQuota.toProgress(
 private const val INITIAL_SCAN_PROGRESS_BATCH = 10
 private const val INITIAL_SCAN_CANDIDATE_PROGRESS_BATCH = 25
 private const val MAX_CONSECUTIVE_OBJECT_INFO_FAILURES = 3
+private const val PROPERTY_READBACK_ATTEMPTS = 3
+private const val PROPERTY_READBACK_DELAY_MS = 120L
 
 private class PacketChannel(private val socket: Socket) : AutoCloseable {
     private val input = BufferedInputStream(socket.getInputStream())
